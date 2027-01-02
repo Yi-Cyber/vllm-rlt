@@ -33,6 +33,15 @@ if TYPE_CHECKING:
     from vllm_rlt.core.state import _SpanProgress
 
 
+# Bound a burst of short waiting prompts to a small prefill pack when the
+# scheduler is serving a small active set. Splitting a multi-arrival short
+# burst into balanced sub-packs leaves total prefill work unchanged while
+# reducing first-token latency for later arrivals.
+_SHORT_PREFILL_PACK_TOKENS = 640
+_SHORT_PREFILL_MAX_PROMPT_TOKENS = 1024
+_SHORT_PREFILL_MAX_ACTIVE = 8
+
+
 @dataclass(slots=True)
 class BatchCandidate:
     batch_work: list[ReadyWork]
@@ -227,6 +236,20 @@ class LoopBatchBuilder:
         self.max_num_spans = scheduler.max_num_seqs
         self.prefill_capacity = prefill_capacity
         self.packed_decode = self._plan_packed_decode()
+        self.pack_token_cap = 0
+        if not self.packed_decode.enabled:
+            prefill_ready = [item for item in queues.ready_core_work if item.prefill]
+            cap = min(self.max_num_tokens, _SHORT_PREFILL_PACK_TOKENS)
+            if (
+                cap < self.max_num_tokens
+                and len(prefill_ready) > 1
+                and len(scheduler._request_states) <= _SHORT_PREFILL_MAX_ACTIVE
+                and all(
+                    0 < item.token_count < _SHORT_PREFILL_MAX_PROMPT_TOKENS
+                    for item in prefill_ready
+                )
+            ):
+                self.pack_token_cap = cap
         self.allow_cross_depth = self.config.scheduler_enable_cross_depth and (
             scheduler._mixed_prefill_core
             or scheduler.decode_pipeline
@@ -460,8 +483,16 @@ class LoopBatchBuilder:
     ) -> _PackedBatch:
         chosen: list[ReadyWork] = []
         prefill_capacity = self.prefill_capacity
-        budget = self.max_num_tokens
+        budget = self.pack_token_cap or self.max_num_tokens
+        used_tokens = 0
+        if self.pack_token_cap:
+            # Running decodes claim their one token per step before prompt
+            # chunks fill the capped budget; candidates within each class
+            # keep their queue order.
+            candidates = [*candidates]
+            candidates.sort(key=lambda i: i.prefill)
         keys: set[tuple[str, int]] = set()
+        packed_prefill = False
         for item in candidates:
             if not budget or len(chosen) == self.max_num_spans:
                 break
@@ -486,17 +517,29 @@ class LoopBatchBuilder:
                     else min(num_tokens, budget)
                 )
             if not 0 < num_tokens <= budget:
-                continue
+                if not (
+                    self.pack_token_cap
+                    and item.progress is not None
+                    and not packed_prefill
+                    and 0 < item.token_count <= self.max_num_tokens - used_tokens
+                ):
+                    continue
+                # Starvation valve: admit an unsplittable in-flight entry
+                # wider than the cap while no prompt work is packed yet.
+                num_tokens = item.token_count
             keys.add(key)
             chosen.append(
                 item if num_tokens == item.token_count else replace(item, token_count=num_tokens)
             )
             budget -= num_tokens
+            used_tokens += num_tokens
+            if item.prefill:
+                packed_prefill = True
             if item.progress is None and item.prefill:
                 prefill_capacity -= num_tokens
         return _PackedBatch(
             chosen,
-            self.max_num_tokens - budget,
+            used_tokens,
             budget == 0 or len(chosen) == self.max_num_spans,
             False,
         )
@@ -638,6 +681,9 @@ class LoopBatchBuilder:
         items = candidates if isinstance(candidates, list) else list(candidates)
         if not items:
             return _PackedBatch([], 0, False, False)
+        if self.pack_token_cap and required_work is None:
+            if any(not i.prefill for i in items):
+                items = [i for i in items if not i.prefill] + [i for i in items if i.prefill]
         s = self.scheduler
         if limits is not None:
             budget, slots, local = limits
@@ -645,10 +691,15 @@ class LoopBatchBuilder:
             budget, slots, local = self.get_decode_reserved_batch_limits(items, required_work)
         else:
             budget, slots, local = self.max_num_tokens, self.max_num_spans, 0
+        raw_budget = budget
+        if self.pack_token_cap:
+            budget = min(budget, self.pack_token_cap)
         prefill_tokens, prefill_slots = budget - local, slots - local
         entry_capacity = self.prefill_capacity
         chosen: list[ReadyWork] = []
         chosen_tokens = 0
+        used_tokens = 0
+        used_decode_tokens = 0
         owners: dict[str, ReadyWork] = {}
         keys = set()
         anchor = items[0]
@@ -681,9 +732,25 @@ class LoopBatchBuilder:
                             item.state, min(count, budget, prefill_tokens, entry_capacity)
                         )
                     if count > prefill_tokens:
-                        continue
+                        if not (
+                            self.pack_token_cap
+                            and item.progress is not None
+                            and not contains_prefill
+                            and 0
+                            < count
+                            <= raw_budget - used_tokens - max(0, local - used_decode_tokens)
+                        ):
+                            continue
                 if not 0 < count <= budget:
-                    continue
+                    if not (
+                        self.pack_token_cap
+                        and item.progress is not None
+                        and not contains_prefill
+                        and 0
+                        < count
+                        <= raw_budget - used_tokens - max(0, local - used_decode_tokens)
+                    ):
+                        continue
                 different = item.depth != anchor.depth
                 if stage is LoopOp.CORE:
                     if blockwise and self._block_key(item) != block:
@@ -764,12 +831,15 @@ class LoopBatchBuilder:
                 keys.add(key)
                 owners[owner] = item
                 budget -= count
+                used_tokens += count
                 if item.prefill:
                     contains_prefill = True
                     prefill_tokens -= count
                     prefill_slots -= 1
                     if item.progress is None:
                         entry_capacity -= count
+                else:
+                    used_decode_tokens += count
                 mixed_depth |= different
                 ordinary = ordinary and is_ordinary_decode(item)
             if not budget or len(chosen) == slots:
